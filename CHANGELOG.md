@@ -2,6 +2,15 @@
 
 Todas las mejoras y novedades relevantes de cada versión de **MirraCast**.
 
+## [v1.0.13] - 2026-12-31
+
+### Novedades
+- improve Wi-Fi routing and audio buffering (5b2cddb)
+
+### Otros cambios
+- docs: actualizar CHANGELOG para v1.0.12 [skip ci] (80218d5)
+
+---
 ## [v1.0.12] - 2026-12-26
 
 ### Otros cambios
