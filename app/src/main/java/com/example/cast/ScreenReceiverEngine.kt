@@ -8,6 +8,7 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
@@ -30,6 +31,8 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -62,6 +65,19 @@ class ScreenReceiverEngine(context: Context) {
     @Volatile
     private var audioTrack: AudioTrack? = null
     private val audioLock = Any()
+    private val audioQueue = LinkedBlockingQueue<ByteArray>()
+    private val queuedAudioBytes = AtomicInteger(0)
+    private val audioPlaybackRunning = AtomicBoolean(false)
+    private var audioPlaybackThread: Thread? = null
+
+    @Volatile
+    private var audioFrameSizeBytes = 4 // stereo 16-bit PCM default
+
+    @Volatile
+    private var prebufferBytes = 23_040 // ~120ms @ 48kHz stereo PCM16
+
+    @Volatile
+    private var maxQueueBytes = 65_280 // ~340ms @ 48kHz stereo PCM16
 
     private val isMuted = AtomicBoolean(false)
     private val audioActive = AtomicBoolean(false)
@@ -99,6 +115,12 @@ class ScreenReceiverEngine(context: Context) {
 
     fun setMuted(muted: Boolean) {
         isMuted.set(muted)
+        synchronized(audioLock) {
+            try {
+                audioTrack?.setVolume(if (muted) 0f else 1f)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     fun start(port: Int, deviceName: String, requiredPin: String?) {
@@ -425,8 +447,8 @@ class ScreenReceiverEngine(context: Context) {
 
                     MirraProtocol.PACKET_AUDIO_DATA -> {
                         bytesInWindow.addAndGet(header.length.toLong())
-                        if (!isMuted.get() && header.length > 0) {
-                            playAudioFrame(reusablePayload, header.length)
+                        if (header.length > 0 && audioActive.get()) {
+                            enqueueAudioFrame(reusablePayload, header.length)
                         }
                     }
 
@@ -569,11 +591,21 @@ class ScreenReceiverEngine(context: Context) {
 
     private fun configureAudioTrack(sampleRate: Int, channels: Int) {
         if (sampleRate !in 8000..96000) return
-        val channelOut = if (channels == 1) {
+        val safeChannels = if (channels == 1) 1 else 2
+        val channelOut = if (safeChannels == 1) {
             AudioFormat.CHANNEL_OUT_MONO
         } else {
             AudioFormat.CHANNEL_OUT_STEREO
         }
+        val frameSize = safeChannels * 2 // 16-bit PCM
+        val bytesPerSecond = sampleRate * frameSize
+        val targetPrebuffer = ((bytesPerSecond * AUDIO_PREBUFFER_MS) / 1000L).toInt()
+            .let { it - (it % frameSize) }
+        val targetMaxQueue = ((bytesPerSecond * AUDIO_MAX_QUEUE_MS) / 1000L).toInt()
+            .let { it - (it % frameSize) }
+        val targetTrackBuf = ((bytesPerSecond * AUDIO_TRACK_BUFFER_MS) / 1000L).toInt()
+            .let { it - (it % frameSize) }
+
         synchronized(audioLock) {
             releaseAudioTrackLocked()
             try {
@@ -584,7 +616,8 @@ class ScreenReceiverEngine(context: Context) {
                 )
                 if (minBuf <= 0) return
 
-                val builder = AudioTrack.Builder()
+                val bufferSizeBytes = maxOf(minBuf * 4, targetTrackBuf)
+                val track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -598,35 +631,108 @@ class ScreenReceiverEngine(context: Context) {
                             .setChannelMask(channelOut)
                             .build(),
                     )
-                    .setBufferSizeInBytes(minBuf * 2)
+                    .setBufferSizeInBytes(bufferSizeBytes)
                     .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                }
-
-                val track = builder.build()
                 if (track.state == AudioTrack.STATE_INITIALIZED) {
-                    track.play()
+                    track.setVolume(if (isMuted.get()) 0f else 1f)
+                    audioFrameSizeBytes = frameSize
+                    prebufferBytes = targetPrebuffer
+                    maxQueueBytes = targetMaxQueue
+                    audioQueue.clear()
+                    queuedAudioBytes.set(0)
                     audioTrack = track
                     audioActive.set(true)
+                    startAudioPlaybackThread(track)
+                    DiagnosticReporter.logEvent(
+                        "AudioTrack listo ${sampleRate}Hz ${safeChannels}ch buf=${bufferSizeBytes}B pre=${targetPrebuffer}B"
+                    )
                 } else {
                     track.release()
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to initialize AudioTrack", e)
+                DiagnosticReporter.logEvent("AudioTrack error: ${e.message}")
             }
         }
     }
 
-    private fun playAudioFrame(data: ByteArray, length: Int) {
-        synchronized(audioLock) {
-            val track = audioTrack ?: return
-            try {
-                track.write(data, 0, length, AudioTrack.WRITE_NON_BLOCKING)
-            } catch (_: Exception) {
+    private fun enqueueAudioFrame(data: ByteArray, length: Int) {
+        val frameSize = audioFrameSizeBytes
+        val alignedLen = length - (length % frameSize)
+        if (alignedLen <= 0) return
+
+        val chunk = data.copyOf(alignedLen)
+        var total = queuedAudioBytes.addAndGet(alignedLen)
+        audioQueue.offer(chunk)
+
+        // Trim oldest chunks if Wi-Fi delivers a burst so latency never drifts permanently
+        val cap = maxQueueBytes
+        val trimTarget = prebufferBytes
+        if (total > cap) {
+            while (total > trimTarget) {
+                val dropped = audioQueue.poll() ?: break
+                total = queuedAudioBytes.addAndGet(-dropped.size)
             }
         }
+    }
+
+    private fun startAudioPlaybackThread(track: AudioTrack) {
+        audioPlaybackRunning.set(true)
+        val thread = Thread({
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            } catch (_: Exception) {
+            }
+            var buffering = true
+            var isPlaying = false
+
+            while (audioPlaybackRunning.get() && isRunning.get()) {
+                try {
+                    if (buffering) {
+                        if (queuedAudioBytes.get() < prebufferBytes) {
+                            Thread.sleep(10L)
+                            continue
+                        }
+                        if (!isPlaying) {
+                            track.play()
+                            isPlaying = true
+                        }
+                        buffering = false
+                    }
+
+                    val chunk = audioQueue.poll(40L, TimeUnit.MILLISECONDS)
+                    if (chunk == null) {
+                        // Brief network underrun: re-buffer smoothly before resuming
+                        buffering = true
+                        continue
+                    }
+                    queuedAudioBytes.addAndGet(-chunk.size)
+
+                    var offset = 0
+                    while (offset < chunk.size && audioPlaybackRunning.get()) {
+                        val written = track.write(
+                            chunk,
+                            offset,
+                            chunk.size - offset,
+                            AudioTrack.WRITE_BLOCKING,
+                        )
+                        if (written <= 0) break
+                        offset += written
+                    }
+                } catch (_: InterruptedException) {
+                    break
+                } catch (e: Exception) {
+                    Log.w(TAG, "Audio playback error", e)
+                    break
+                }
+            }
+        }, "MirraAudioPlay").apply {
+            isDaemon = true
+        }
+        audioPlaybackThread = thread
+        thread.start()
     }
 
     private fun releaseAudioTrack() {
@@ -636,6 +742,12 @@ class ScreenReceiverEngine(context: Context) {
     }
 
     private fun releaseAudioTrackLocked() {
+        audioPlaybackRunning.set(false)
+        audioPlaybackThread?.interrupt()
+        audioPlaybackThread = null
+        audioQueue.clear()
+        queuedAudioBytes.set(0)
+
         val current = audioTrack ?: return
         audioTrack = null
         try {
@@ -651,5 +763,8 @@ class ScreenReceiverEngine(context: Context) {
 
     companion object {
         private const val TAG = "MirraReceiver"
+        private const val AUDIO_PREBUFFER_MS = 120L
+        private const val AUDIO_MAX_QUEUE_MS = 340L
+        private const val AUDIO_TRACK_BUFFER_MS = 180L
     }
 }

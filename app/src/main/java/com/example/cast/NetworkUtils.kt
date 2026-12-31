@@ -2,6 +2,7 @@ package com.example.cast
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -34,6 +35,91 @@ object NetworkUtils {
         }
         // Fallback for local Wi-Fi Hotspot (tethering) where activeNetwork may be cellular or null
         return getHotspotOrWifiIpv4() != null
+    }
+
+    /**
+     * Finds an active Wi-Fi or Ethernet [Network] handle even when cellular data is the system
+     * default route (common on Huawei EMUI Wi-Fi+ / Smart Data Switching).
+     * Prefers the network whose IPv4 address shares the same /24 subnet as [targetHost].
+     */
+    @Suppress("DEPRECATION")
+    fun findLocalNetworkForTarget(context: Context, targetHost: String): Network? {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return null
+        val targetPrefix = ipv4Prefix24(targetHost)
+        var fallbackWifi: Network? = null
+        return try {
+            for (network in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(network) ?: continue
+                val isLan = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                if (!isLan) continue
+
+                if (fallbackWifi == null) {
+                    fallbackWifi = network
+                }
+
+                if (targetPrefix != null) {
+                    val linkProps = cm.getLinkProperties(network)
+                    val sameSubnet = linkProps?.linkAddresses?.any { la ->
+                        val addr = la.address
+                        addr is Inet4Address && ipv4Prefix24(addr.hostAddress.orEmpty()) == targetPrefix
+                    } == true
+                    if (sameSubnet) {
+                        return network
+                    }
+                }
+            }
+            fallbackWifi
+        } catch (_: Exception) {
+            fallbackWifi
+        }
+    }
+
+    /**
+     * Returns the best non-cellular local IPv4 address to bind an outgoing LAN socket to,
+     * preferring an interface matching [targetHost]'s /24 subnet (works for Wi-Fi and Hotspot).
+     */
+    fun findLocalIpv4ForTarget(targetHost: String): String? {
+        val targetPrefix = ipv4Prefix24(targetHost)
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            val candidates = mutableListOf<Pair<Int, String>>()
+            for (intf in interfaces) {
+                if (!intf.isUp || intf.isLoopback) continue
+                val name = intf.name.lowercase()
+                if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("tun")) {
+                    continue
+                }
+                val basePriority = when {
+                    name.startsWith("wlan") -> 2
+                    name.startsWith("eth") -> 3
+                    name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("rndis") -> 4
+                    else -> 6
+                }
+                for (addr in intf.inetAddresses) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        val priority = if (targetPrefix != null && ipv4Prefix24(ip) == targetPrefix) {
+                            0
+                        } else {
+                            basePriority
+                        }
+                        candidates.add(priority to ip)
+                    }
+                }
+            }
+            candidates.minByOrNull { it.first }?.second
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun ipv4Prefix24(ip: String): String? {
+        val clean = ip.trim()
+        if (!isValidIpv4(clean)) return null
+        val lastDot = clean.lastIndexOf('.')
+        return if (lastDot > 0) clean.substring(0, lastDot) else null
     }
 
     fun getLocalIpv4Address(): String? {

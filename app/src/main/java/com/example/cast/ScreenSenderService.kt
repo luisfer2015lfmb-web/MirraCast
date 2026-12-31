@@ -29,6 +29,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.Log
@@ -226,20 +227,43 @@ class ScreenSenderService : Service() {
         try {
             val (rawW, rawH, densityDpi) = getDisplayMetricsInfo()
             val (initialW, initialH) = NetworkUtils.computeAlignedSize(rawW, rawH, shortEdge)
-            val localIp = NetworkUtils.getLocalIpv4Address() ?: "sin-ip"
-            DiagnosticReporter.logEvent(
-                "Sender conectando $localIp -> $targetHost:$targetPort (${initialW}x${initialH}@${targetFps}fps audio=$streamAudioEnabled)"
-            )
+            val targetNetwork = NetworkUtils.findLocalNetworkForTarget(applicationContext, targetHost)
+            val localLanIp = NetworkUtils.findLocalIpv4ForTarget(targetHost)
+            val rawSocket = targetNetwork?.socketFactory?.createSocket() ?: Socket()
+            var boundVia = if (targetNetwork != null) "wifiNet" else "default"
+            var boundIp: String? = null
 
-            currentSocket = Socket().apply {
+            currentSocket = rawSocket.apply {
                 tcpNoDelay = true
                 sendBufferSize = 512 * 1024
                 receiveBufferSize = 64 * 1024
-                connect(InetSocketAddress(targetHost, targetPort), 7000)
-                soTimeout = 6000
+                if (targetNetwork != null) {
+                    try {
+                        targetNetwork.bindSocket(this)
+                    } catch (bindNetEx: Exception) {
+                        boundVia = "wifiNet-bindFail(${bindNetEx::class.java.simpleName})"
+                    }
+                }
+                if (localLanIp != null) {
+                    try {
+                        bind(InetSocketAddress(localLanIp, 0))
+                        boundIp = localLanIp
+                    } catch (bindIpEx: Exception) {
+                        DiagnosticReporter.logEvent(
+                            "No se pudo enlazar origen $localLanIp: ${bindIpEx.message}"
+                        )
+                    }
+                }
             }
+            DiagnosticReporter.logEvent(
+                "Sender conectando via=$boundVia origen=${boundIp ?: "auto"} -> $targetHost:$targetPort (${initialW}x${initialH}@${targetFps}fps audio=$streamAudioEnabled)"
+            )
+            currentSocket.connect(InetSocketAddress(targetHost, targetPort), 7000)
+            currentSocket.soTimeout = 6000
             socket = currentSocket
-            DiagnosticReporter.logEvent("TCP conectado a $targetHost:$targetPort")
+            DiagnosticReporter.logEvent(
+                "TCP conectado ${currentSocket.localAddress?.hostAddress ?: "?"} -> $targetHost:$targetPort"
+            )
 
             val out = DataOutputStream(BufferedOutputStream(currentSocket.getOutputStream(), 128 * 1024))
             val input = DataInputStream(BufferedInputStream(currentSocket.getInputStream(), 8 * 1024))
@@ -642,7 +666,7 @@ class ScreenSenderService : Service() {
             AudioRecord.Builder()
                 .setAudioPlaybackCaptureConfig(captureConfig)
                 .setAudioFormat(audioFormat)
-                .setBufferSizeInBytes(maxOf(minBufSize, chunkBytes * 2))
+                .setBufferSizeInBytes(maxOf(minBufSize * 2, chunkBytes * 8))
                 .build()
         } catch (e: Exception) {
             Log.w(TAG, "AudioPlaybackCapture init failed", e)
@@ -658,7 +682,16 @@ class ScreenSenderService : Service() {
         audioActiveFlag.set(true)
 
         audioJob = serviceScope.launch(Dispatchers.IO) {
+            val prevPriority = try {
+                Process.getThreadPriority(Process.myTid())
+            } catch (_: Exception) {
+                Process.THREAD_PRIORITY_DEFAULT
+            }
             try {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+                } catch (_: Exception) {
+                }
                 val cfgPayload = ByteBuffer.allocate(5)
                     .putInt(sampleRate)
                     .put(channels.toByte())
@@ -674,20 +707,24 @@ class ScreenSenderService : Service() {
 
                 record.startRecording()
                 val buffer = ByteArray(chunkBytes)
+                val frameBytes = channels * 2
                 while (isActive && isStreaming.get()) {
-                    val read = record.read(buffer, 0, buffer.size)
+                    val read = record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
                     if (read > 0) {
-                        synchronized(writeLock) {
-                            MirraProtocol.writePacket(
-                                out,
-                                MirraProtocol.PACKET_AUDIO_DATA,
-                                SystemClock.elapsedRealtime(),
-                                buffer,
-                                0,
-                                read,
-                            )
+                        val aligned = read - (read % frameBytes)
+                        if (aligned > 0) {
+                            synchronized(writeLock) {
+                                MirraProtocol.writePacket(
+                                    out,
+                                    MirraProtocol.PACKET_AUDIO_DATA,
+                                    SystemClock.elapsedRealtime(),
+                                    buffer,
+                                    0,
+                                    aligned,
+                                )
+                            }
+                            bytesSentInWindow.addAndGet(aligned.toLong())
                         }
-                        bytesSentInWindow.addAndGet(read.toLong())
                     } else if (read < 0) {
                         break
                     }
@@ -695,6 +732,10 @@ class ScreenSenderService : Service() {
             } catch (e: Exception) {
                 Log.w(TAG, "Audio capture stopped", e)
             } finally {
+                try {
+                    Process.setThreadPriority(prevPriority)
+                } catch (_: Exception) {
+                }
                 audioActiveFlag.set(false)
                 releaseAudioRecord()
             }
