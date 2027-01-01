@@ -4,6 +4,11 @@ on:
   push:
     branches: [ main, master ]
     tags: [ 'v*' ]
+    paths-ignore:
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - '**.md'
+      - '.gitignore'
   workflow_dispatch:
     inputs:
       release_tag:
