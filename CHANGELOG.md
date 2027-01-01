@@ -2,6 +2,13 @@
 
 Todas las mejoras y novedades relevantes de cada versión de **MirraCast**.
 
+## [v1.0.14] - 2027-01-01
+
+### Otros cambios
+- ci: ignore documentation changes in APK build workflow (a450319)
+- docs: actualizar CHANGELOG para v1.0.13 [skip ci] (53f76ec)
+
+---
 ## [v1.0.13] - 2026-12-31
 
 ### Novedades
